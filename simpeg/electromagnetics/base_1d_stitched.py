@@ -495,6 +495,7 @@ class BaseStitchedEM1DSimulation(BaseSimulation):
                 "_J",
                 "_Jmatrix_sigma",
                 "_Jmatrix_height",
-                "_gtg_diag",
+                # the name getJtJdiag caches under, so the diagonal is rebuilt with J
+                "_gtgdiag",
             ]
         return toDelete
