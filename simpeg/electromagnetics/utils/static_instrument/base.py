@@ -70,6 +70,85 @@ from . import xyzfilter
 from .schedules import TargetMisfitInUse
 
 
+# ── which forward a system uses, by default ─────────────────────────────────
+#: The values ``simulation__forward``, ``simulation__device`` and
+#: ``simulation__dtype`` accept; the first of each is the default.
+SIMULATION_FORWARDS = ("simpeg", "anemone")
+SIMULATION_DEVICES = ("cpu", "cuda", "mps")
+SIMULATION_DTYPES = ("float64", "float32", "mixed")
+
+
+def simulation_defaults(environ=None):
+    """Defaults of the parameters that choose the forward, from the environment.
+
+    An environment (a container image) built for one forward sets these
+    variables in its build recipe. The parameters then default to them, so the
+    environment's form shows them and a job that does not set them uses them.
+    A parameter given explicitly always wins.
+
+    ======================================  ==========================  =========
+    variable                                parameter                   if unset
+    ======================================  ==========================  =========
+    ``YMERFLOW_SIMULATION_FORWARD``         ``simulation__forward``     simpeg
+    ``YMERFLOW_SIMULATION_DEVICE``          ``simulation__device``      cpu
+    ``YMERFLOW_SIMULATION_DTYPE``           ``simulation__dtype``       float64
+    ``YMERFLOW_SIMULATION_BATCH_SIZE``      ``simulation__batch_size``  0
+    ======================================  ==========================  =========
+
+    Parameters
+    ----------
+    environ : mapping, optional
+        Where to read the variables; ``os.environ`` by default.
+
+    Returns
+    -------
+    dict
+        ``forward``, ``device`` and ``dtype`` (str) and ``batch_size`` (int,
+        soundings per call; 0 means the backend's own default).
+
+    Raises
+    ------
+    ValueError
+        If a variable is set to a value its parameter does not accept. A
+        variable that is set but empty counts as unset.
+    """
+    environ = os.environ if environ is None else environ
+
+    def read(name):
+        # set but empty or blank counts as unset
+        value = (environ.get("YMERFLOW_SIMULATION_" + name) or "").strip()
+        return value or None
+
+    defaults = {}
+    for key, choices in (("forward", SIMULATION_FORWARDS),
+                         ("device", SIMULATION_DEVICES),
+                         ("dtype", SIMULATION_DTYPES)):
+        value = read(key.upper())
+        if value is None:
+            value = choices[0]
+        if value not in choices:
+            raise ValueError(
+                "YMERFLOW_SIMULATION_%s is %r; it must be one of %s."
+                % (key.upper(), value, ", ".join(choices)))
+        defaults[key] = value
+
+    batch_size = read("BATCH_SIZE")
+    if batch_size is None:
+        defaults["batch_size"] = 0
+    else:
+        if not batch_size.isdigit():
+            raise ValueError(
+                "YMERFLOW_SIMULATION_BATCH_SIZE is %r; it must be a whole "
+                "number of soundings, 0 or more." % batch_size)
+        defaults["batch_size"] = int(batch_size)
+    return defaults
+
+
+# Read once, when this module is imported: the class attributes below take
+# their defaults from it, and the platform reads its forms off those attributes.
+_SIMULATION_DEFAULTS = simulation_defaults()
+
+
 class XYZClusterer:
     """Cluster AEM soundings by data similarity to build a clustered start model.
 
@@ -525,14 +604,35 @@ class XYZSystem(object):
     simulation__n_cpu = 0
     "Number of CPU threads for parallel simulation. Default 0 means auto-detect from the pod's CPU limit (CPU_LIMIT env var, then cgroup CFS quota, then node core count); None is treated the same way. A positive value pins that many worker processes verbatim (explicit override always wins). Increasing beyond the number of physical cores gives diminishing returns."
     simulation__fast_coefficients = False
-    "Build the per-sounding forward coefficients by an EXACT single-reference rescale over source height (see Simulation1DLayeredStitchedFastCoeff). Replaces the O(n_soundings) coefficient build (the dominant fixed cost of a large inversion) with one reference build plus a per-sounding scalar exp. Exact to floating-point epsilon under fixed survey geometry: the forward response and inverted model are identical to the stock per-sounding build."
-    def make_simulation(self, survey, thicknesses):
+    "Build the per-sounding forward coefficients by an EXACT single-reference rescale over source height (see Simulation1DLayeredStitchedFastCoeff). Replaces the O(n_soundings) coefficient build (the dominant fixed cost of a large inversion) with one reference build plus a per-sounding scalar exp. Exact to floating-point epsilon under fixed survey geometry: the forward response and inverted model are identical to the stock per-sounding build. Belongs to the simpeg forward; the anemone forward does the same rescale itself and ignores this."
+    simulation__forward : typing.Literal['simpeg', 'anemone'] = _SIMULATION_DEFAULTS["forward"]
+    "Which code computes the forward response and its Jacobian. 'simpeg' is simpeg's own stitched 1D forward, one sounding per worker process. 'anemone' is anemone's PyTorch forward, which evaluates batches of soundings in one call on a CPU or a GPU, models the transmitter as the GEX's polygon loop and averages each gate over its window; it needs torch and anemone installed (the simpeg[anemone] extra) and a system described by a GEX. The default is the environment's (YMERFLOW_SIMULATION_FORWARD), 'simpeg' where that is not set. The run's log says which forward was built."
+    simulation__device : typing.Literal['cpu', 'cuda', 'mps'] = _SIMULATION_DEFAULTS["device"]
+    "Where the anemone forward runs: 'cpu', 'cuda' (an NVIDIA GPU) or 'mps' (the GPU of Apple silicon, float32 only). The simpeg forward does not use it. Default from YMERFLOW_SIMULATION_DEVICE, 'cpu' where that is not set."
+    simulation__dtype : typing.Literal['float64', 'float32', 'mixed'] = _SIMULATION_DEFAULTS["dtype"]
+    "Precision of the anemone forward's arithmetic. 'float64' is double precision throughout. 'float32' sets the forward up in double precision and evaluates it in single precision, which is what most GPUs run fast. 'mixed' keeps the layered-earth reflection coefficient and its derivative in double precision and does the transforms to gate values in single precision. The response and the Jacobian come back to simpeg in double precision in every case. The simpeg forward does not use it. Default from YMERFLOW_SIMULATION_DTYPE, 'float64' where that is not set."
+    simulation__batch_size : int = _SIMULATION_DEFAULTS["batch_size"]
+    "Soundings the anemone forward evaluates per call. Memory sets the limit, more than speed: the Jacobian's working arrays grow with layers x soundings per call x kernel points. 0 uses the backend's default. The simpeg forward does not use it. Default from YMERFLOW_SIMULATION_BATCH_SIZE, 0 where that is not set."
+
+    def _simulation_n_cpu(self):
+        """``simulation__n_cpu``, with 0 or None resolved to the CPUs this process may use."""
         n_cpu = self.simulation__n_cpu
         if n_cpu is None or n_cpu == 0:
             n_cpu = detect_cpu_availability()
-        sim_cls = (Simulation1DLayeredStitchedFastCoeff
-                   if self.simulation__fast_coefficients
-                   else tdem.Simulation1DLayeredStitched)
+        return n_cpu
+
+    def _simulation_solver(self):
+        """The linear solver class ``simulation__solver`` names.
+
+        The stitched 1D forwards solve no linear system themselves. The inversion
+        takes the simulation's solver for the regularization's Hessian, so every
+        forward's simulation is given the same one.
+
+        Raises
+        ------
+        ValueError
+            If Pardiso is asked for where pymatsolver cannot provide it.
+        """
         if 'pardiso' in self.simulation__solver.lower():
             if not PARDISO_AVAILABLE:
                 raise ValueError(
@@ -540,23 +640,47 @@ class XYZSystem(object):
                     "in this environment (it needs the pydiso package, on x86-64 with Intel MKL). "
                     "Use 'LU', or install pydiso.")
             print('Using Pardiso solver')
-            sim = sim_cls(
-                survey=survey,
-                thicknesses=thicknesses,
-                sigmaMap=maps.ExpMap(nP=self.n_param(thicknesses)),
-                solver=PardisoSolver,
-                parallel=self.simulation__parallel,
-                n_cpu=n_cpu)
-        else:
-            print('Using default (spLU) solver')
-            sim = sim_cls(
-                survey=survey,
-                thicknesses=thicknesses,
-                sigmaMap=maps.ExpMap(nP=self.n_param(thicknesses)),
-                solver=SolverLU,
-                parallel=self.simulation__parallel,
-                n_cpu=n_cpu)
-        return sim
+            return PardisoSolver
+        print('Using default (spLU) solver')
+        return SolverLU
+
+    def make_anemone_simulation(self, survey, thicknesses):
+        """The simulation with anemone's forward; for systems described by a GEX.
+
+        The anemone forward needs the transmitter loop, the receiver position,
+        the gate windows, the waveforms and the receiver filters, which a
+        system knows only from a GEX. ``MeasuredTEMXYZSystem`` provides this.
+
+        Raises
+        ------
+        NotImplementedError
+            Always, in this base class.
+        """
+        raise NotImplementedError(
+            "simulation__forward is 'anemone', but %s does not describe its "
+            "instrument by a GEX, which the anemone forward is built from. Use "
+            "the Measured TEM system, or simulation__forward='simpeg'."
+            % type(self).__name__)
+
+    def make_simulation(self, survey, thicknesses):
+        forward = self.simulation__forward
+        if forward == "anemone":
+            return self.make_anemone_simulation(survey, thicknesses)
+        if forward != "simpeg":
+            raise ValueError(
+                "simulation__forward is %r; it must be one of %s."
+                % (forward, ", ".join(SIMULATION_FORWARDS)))
+        n_cpu = self._simulation_n_cpu()
+        sim_cls = (Simulation1DLayeredStitchedFastCoeff
+                   if self.simulation__fast_coefficients
+                   else tdem.Simulation1DLayeredStitched)
+        return sim_cls(
+            survey=survey,
+            thicknesses=thicknesses,
+            sigmaMap=maps.ExpMap(nP=self.n_param(thicknesses)),
+            solver=self._simulation_solver(),
+            parallel=self.simulation__parallel,
+            n_cpu=n_cpu)
 
     def make_data(self, survey):
         return data.Data(

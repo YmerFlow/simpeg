@@ -55,6 +55,12 @@ dask = ["dask", "zarr", "fsspec>=0.3.3"]
 choclo = ["choclo"]
 reporting = ["scooby"]
 plotting = ["plotly"]
+# anemone's PyTorch forward for the stitched 1D TEM simulation. Pinned by commit: the
+# backend reads anemone internals. Install torch first where the build matters (CUDA).
+anemone = [
+    "torch",
+    "anemone-core @ git+https://github.com/hydrogeophysicsgroup/anemone.git@60ad16ad67ad625174f404c42671da8f54cdddb6",
+]
 all = [
     "simpeg[dask,choclo,plotting,reporting]"
 ] # all optional *runtime* dependencies (not related to development)
