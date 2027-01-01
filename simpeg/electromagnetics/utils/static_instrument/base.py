@@ -30,9 +30,15 @@ from simpeg.electromagnetics.utils.doi_utils import doi_christiansen_auken
 from simpeg.regularization import LaterallyConstrained
 
 from .thickness import build_log_spaced_layer_thick
-from .schedules import MisfitDrivenBetaSchedule, RecordBeta, StartingBeta
+from .schedules import (
+    BetaFloor,
+    MisfitDrivenBetaSchedule,
+    RecordBeta,
+    RelativeNormChangeStop,
+    StartingBeta,
+)
 from .smoothness import (
-    crs_unit, inline_links, length_scale_of, otherline_links, resolve_pair)
+    LENGTH_SCALE_GROUP, crs_unit, inline_links, otherline_links, resolve_pair)
 from .utils import (detect_cpu_availability, describe_layers, lateral_median, layer_tops,
                     load_start_models, match_soundings, median_line_spacing,
                     sounding_keys, start_model_resistivity)
@@ -62,6 +68,85 @@ import typing
 
 from . import xyzfilter
 from .schedules import TargetMisfitInUse
+
+
+# ── which forward a system uses, by default ─────────────────────────────────
+#: The values ``simulation__forward``, ``simulation__device`` and
+#: ``simulation__dtype`` accept; the first of each is the default.
+SIMULATION_FORWARDS = ("simpeg", "anemone")
+SIMULATION_DEVICES = ("cpu", "cuda", "mps")
+SIMULATION_DTYPES = ("float64", "float32", "mixed")
+
+
+def simulation_defaults(environ=None):
+    """Defaults of the parameters that choose the forward, from the environment.
+
+    An environment (a container image) built for one forward sets these
+    variables in its build recipe. The parameters then default to them, so the
+    environment's form shows them and a job that does not set them uses them.
+    A parameter given explicitly always wins.
+
+    ======================================  ==========================  =========
+    variable                                parameter                   if unset
+    ======================================  ==========================  =========
+    ``YMERFLOW_SIMULATION_FORWARD``         ``simulation__forward``     simpeg
+    ``YMERFLOW_SIMULATION_DEVICE``          ``simulation__device``      cpu
+    ``YMERFLOW_SIMULATION_DTYPE``           ``simulation__dtype``       float64
+    ``YMERFLOW_SIMULATION_BATCH_SIZE``      ``simulation__batch_size``  0
+    ======================================  ==========================  =========
+
+    Parameters
+    ----------
+    environ : mapping, optional
+        Where to read the variables; ``os.environ`` by default.
+
+    Returns
+    -------
+    dict
+        ``forward``, ``device`` and ``dtype`` (str) and ``batch_size`` (int,
+        soundings per call; 0 means the backend's own default).
+
+    Raises
+    ------
+    ValueError
+        If a variable is set to a value its parameter does not accept. A
+        variable that is set but empty counts as unset.
+    """
+    environ = os.environ if environ is None else environ
+
+    def read(name):
+        # set but empty or blank counts as unset
+        value = (environ.get("YMERFLOW_SIMULATION_" + name) or "").strip()
+        return value or None
+
+    defaults = {}
+    for key, choices in (("forward", SIMULATION_FORWARDS),
+                         ("device", SIMULATION_DEVICES),
+                         ("dtype", SIMULATION_DTYPES)):
+        value = read(key.upper())
+        if value is None:
+            value = choices[0]
+        if value not in choices:
+            raise ValueError(
+                "YMERFLOW_SIMULATION_%s is %r; it must be one of %s."
+                % (key.upper(), value, ", ".join(choices)))
+        defaults[key] = value
+
+    batch_size = read("BATCH_SIZE")
+    if batch_size is None:
+        defaults["batch_size"] = 0
+    else:
+        if not batch_size.isdigit():
+            raise ValueError(
+                "YMERFLOW_SIMULATION_BATCH_SIZE is %r; it must be a whole "
+                "number of soundings, 0 or more." % batch_size)
+        defaults["batch_size"] = int(batch_size)
+    return defaults
+
+
+# Read once, when this module is imported: the class attributes below take
+# their defaults from it, and the platform reads its forms off those attributes.
+_SIMULATION_DEFAULTS = simulation_defaults()
 
 
 class XYZClusterer:
@@ -519,14 +604,35 @@ class XYZSystem(object):
     simulation__n_cpu = 0
     "Number of CPU threads for parallel simulation. Default 0 means auto-detect from the pod's CPU limit (CPU_LIMIT env var, then cgroup CFS quota, then node core count); None is treated the same way. A positive value pins that many worker processes verbatim (explicit override always wins). Increasing beyond the number of physical cores gives diminishing returns."
     simulation__fast_coefficients = False
-    "Build the per-sounding forward coefficients by an EXACT single-reference rescale over source height (see Simulation1DLayeredStitchedFastCoeff). Replaces the O(n_soundings) coefficient build (the dominant fixed cost of a large inversion) with one reference build plus a per-sounding scalar exp. Exact to floating-point epsilon under fixed survey geometry: the forward response and inverted model are identical to the stock per-sounding build."
-    def make_simulation(self, survey, thicknesses):
+    "Build the per-sounding forward coefficients by an EXACT single-reference rescale over source height (see Simulation1DLayeredStitchedFastCoeff). Replaces the O(n_soundings) coefficient build (the dominant fixed cost of a large inversion) with one reference build plus a per-sounding scalar exp. Exact to floating-point epsilon under fixed survey geometry: the forward response and inverted model are identical to the stock per-sounding build. Belongs to the simpeg forward; the anemone forward does the same rescale itself and ignores this."
+    simulation__forward : typing.Literal['simpeg', 'anemone'] = _SIMULATION_DEFAULTS["forward"]
+    "Which code computes the forward response and its Jacobian. 'simpeg' is simpeg's own stitched 1D forward, one sounding per worker process. 'anemone' is anemone's PyTorch forward, which evaluates batches of soundings in one call on a CPU or a GPU, models the transmitter as the GEX's polygon loop and averages each gate over its window; it needs torch and anemone installed (the simpeg[anemone] extra) and a system described by a GEX. The default is the environment's (YMERFLOW_SIMULATION_FORWARD), 'simpeg' where that is not set. The run's log says which forward was built."
+    simulation__device : typing.Literal['cpu', 'cuda', 'mps'] = _SIMULATION_DEFAULTS["device"]
+    "Where the anemone forward runs: 'cpu', 'cuda' (an NVIDIA GPU) or 'mps' (the GPU of Apple silicon, float32 only). The simpeg forward does not use it. Default from YMERFLOW_SIMULATION_DEVICE, 'cpu' where that is not set."
+    simulation__dtype : typing.Literal['float64', 'float32', 'mixed'] = _SIMULATION_DEFAULTS["dtype"]
+    "Precision of the anemone forward's arithmetic. 'float64' is double precision throughout. 'float32' sets the forward up in double precision and evaluates it in single precision, which is what most GPUs run fast. 'mixed' keeps the layered-earth reflection coefficient and its derivative in double precision and does the transforms to gate values in single precision. The response and the Jacobian come back to simpeg in double precision in every case. The simpeg forward does not use it. Default from YMERFLOW_SIMULATION_DTYPE, 'float64' where that is not set."
+    simulation__batch_size : int = _SIMULATION_DEFAULTS["batch_size"]
+    "Soundings the anemone forward evaluates per call. Memory sets the limit, more than speed: the Jacobian's working arrays grow with layers x soundings per call x kernel points. 0 uses the backend's default. The simpeg forward does not use it. Default from YMERFLOW_SIMULATION_BATCH_SIZE, 0 where that is not set."
+
+    def _simulation_n_cpu(self):
+        """``simulation__n_cpu``, with 0 or None resolved to the CPUs this process may use."""
         n_cpu = self.simulation__n_cpu
         if n_cpu is None or n_cpu == 0:
             n_cpu = detect_cpu_availability()
-        sim_cls = (Simulation1DLayeredStitchedFastCoeff
-                   if self.simulation__fast_coefficients
-                   else tdem.Simulation1DLayeredStitched)
+        return n_cpu
+
+    def _simulation_solver(self):
+        """The linear solver class ``simulation__solver`` names.
+
+        The stitched 1D forwards solve no linear system themselves. The inversion
+        takes the simulation's solver for the regularization's Hessian, so every
+        forward's simulation is given the same one.
+
+        Raises
+        ------
+        ValueError
+            If Pardiso is asked for where pymatsolver cannot provide it.
+        """
         if 'pardiso' in self.simulation__solver.lower():
             if not PARDISO_AVAILABLE:
                 raise ValueError(
@@ -534,23 +640,47 @@ class XYZSystem(object):
                     "in this environment (it needs the pydiso package, on x86-64 with Intel MKL). "
                     "Use 'LU', or install pydiso.")
             print('Using Pardiso solver')
-            sim = sim_cls(
-                survey=survey,
-                thicknesses=thicknesses,
-                sigmaMap=maps.ExpMap(nP=self.n_param(thicknesses)),
-                solver=PardisoSolver,
-                parallel=self.simulation__parallel,
-                n_cpu=n_cpu)
-        else:
-            print('Using default (spLU) solver')
-            sim = sim_cls(
-                survey=survey,
-                thicknesses=thicknesses,
-                sigmaMap=maps.ExpMap(nP=self.n_param(thicknesses)),
-                solver=SolverLU,
-                parallel=self.simulation__parallel,
-                n_cpu=n_cpu)
-        return sim
+            return PardisoSolver
+        print('Using default (spLU) solver')
+        return SolverLU
+
+    def make_anemone_simulation(self, survey, thicknesses):
+        """The simulation with anemone's forward; for systems described by a GEX.
+
+        The anemone forward needs the transmitter loop, the receiver position,
+        the gate windows, the waveforms and the receiver filters, which a
+        system knows only from a GEX. ``MeasuredTEMXYZSystem`` provides this.
+
+        Raises
+        ------
+        NotImplementedError
+            Always, in this base class.
+        """
+        raise NotImplementedError(
+            "simulation__forward is 'anemone', but %s does not describe its "
+            "instrument by a GEX, which the anemone forward is built from. Use "
+            "the Measured TEM system, or simulation__forward='simpeg'."
+            % type(self).__name__)
+
+    def make_simulation(self, survey, thicknesses):
+        forward = self.simulation__forward
+        if forward == "anemone":
+            return self.make_anemone_simulation(survey, thicknesses)
+        if forward != "simpeg":
+            raise ValueError(
+                "simulation__forward is %r; it must be one of %s."
+                % (forward, ", ".join(SIMULATION_FORWARDS)))
+        n_cpu = self._simulation_n_cpu()
+        sim_cls = (Simulation1DLayeredStitchedFastCoeff
+                   if self.simulation__fast_coefficients
+                   else tdem.Simulation1DLayeredStitched)
+        return sim_cls(
+            survey=survey,
+            thicknesses=thicknesses,
+            sigmaMap=maps.ExpMap(nP=self.n_param(thicknesses)),
+            solver=self._simulation_solver(),
+            parallel=self.simulation__parallel,
+            n_cpu=n_cpu)
 
     def make_data(self, survey):
         return data.Data(
@@ -739,10 +869,12 @@ class XYZSystem(object):
         cluster_opts['startmodel__lateral_median'] = 0
         cluster_opts['validate'] = False
         cluster_opts['doi__enable'] = False  # only the start model is used
-        cluster_opts['regularization__alpha_r'] = 0
-        # No lateral links between medoids: drop a lateral length or line split the parent
-        # was given, which would disagree with alpha_r 0.
-        for key in ('L_r', 'alpha_r_inline', 'L_inline', 'alpha_r_otherline', 'L_otherline'):
+        # No lateral links between medoids: every lateral alpha 0, and the lengths the parent
+        # was given dropped, since they would disagree with it. (An option set to None
+        # means "not given", so the default lengths would come back.)
+        for key in ('alpha_r', 'alpha_r_inline', 'alpha_r_otherline'):
+            cluster_opts['regularization__' + key] = 0
+        for key in ('L_r', 'L_inline', 'L_otherline'):
             cluster_opts['regularization__' + key] = None
         cluster_opts['sounding_filter'] = raw_medoid_indices
         for key, val in self.options.items():
@@ -759,6 +891,8 @@ class XYZSystem(object):
         self._cached_cluster_startmodel = startmodel
         return startmodel
 
+    regularization: LENGTH_SCALE_GROUP
+    "Smallness and smoothness weights. Each smoothness weight alpha has a length scale L, alpha = alpha_s * L**2, and either can be given."
     regularization__mref: typing.Literal['auto', 'startmodel', 'halfspace'] = 'auto'
     "Reference model for regularization: 'startmodel' uses the start model (the cluster-derived one when clustering is on); 'halfspace' uses a flat halfspace at startmodel__res. 'auto' (default) is 'halfspace' when starting from startmodel__dataset, so the smallness term does not pull the result back toward the earlier models, and 'startmodel' otherwise."
 
@@ -785,119 +919,90 @@ class XYZSystem(object):
     #    6) geomean of the linespacing and sounding spacing: sqrt(line_space * sound_space)
     #        - 25m sounding spacing, 100m line spacing: h=50, alpha_s=4e-4
     regularization__alpha_s = 1e-4
-    """Smallness weight — anchors every model cell toward the reference resistivity (startmodel__res).
+    """Smallness weight: pulls every model cell toward the reference model (regularization__mref).
 
-    Unlike alpha_r and alpha_z, which enforce smoothness between neighboring cells, alpha_s acts
-    globally: it adds a cost for any cell that deviates from the reference model, regardless of its
+    Unlike the smoothness terms, which act between neighboring cells, alpha_s acts on each cell
+    alone: it adds a cost for any cell that deviates from the reference model, regardless of its
     neighbors. This is important in poorly-sampled regions (deep layers, survey edges) where the
-    data have little sensitivity — without alpha_s the model is free to drift to arbitrary values in
-    those regions.
+    data have little sensitivity; without alpha_s the model is free to drift to arbitrary values
+    in those regions.
 
-    IMPORTANT: alpha_s does NOT control lateral resolution. To suppress short-wavelength lateral
-    structure, increase alpha_r instead. alpha_s only controls how strongly the whole model is pulled
-    toward the starting resistivity.
+    The smoothness weights are tied to it by their length scales, alpha = alpha_s * L**2 (see
+    regularization__L_r). A length scale is the distance at which smoothness and smallness weigh
+    the same: structure shorter than L is smoothed out, and further than L from where the data
+    constrain the model, the reference model takes over. Changing only alpha_s keeps the lengths
+    and scales every alpha with it, so the shape of the regularization is unchanged and only its
+    overall size moves, which an estimated starting beta follows.
 
-    Scaling: alpha_s ≈ 1/h², where h is the geometric mean of sounding spacing and line spacing.
-    This keeps alpha_s numerically comparable to the smoothness terms (alpha_r, alpha_z = 1.0 by default):
-      - 25 m sounding / 100 m line spacing  →  h = 50 m  →  alpha_s ≈ 4e-4
-      - 30 m sounding / 100 m line spacing  →  h = 55 m  →  alpha_s ≈ 3e-4
-      - 100 m sounding / 100 m line spacing →  h = 100 m →  alpha_s ≈ 1e-4  (default)
-      - 25 m sounding / 400 m line spacing  →  h = 100 m →  alpha_s ≈ 1e-4
-
-    Too large: resistivity contrasts are suppressed and the model sits near startmodel__res everywhere.
-    Too small: the model drifts freely in low-sensitivity regions, producing depth artifacts or
-    spurious structure between flight lines.
+    alpha_s does NOT control lateral resolution; the length scales do. At the default 1e-4 the
+    default lengths give alpha_r 25 and alpha_z 0.25.
     """
-    regularization__alpha_r = 1.
-    """Lateral smoothness weight — penalizes resistivity differences between neighboring soundings.
+    regularization__alpha_r = 25.
+    """Lateral smoothness weight for data that cannot be split along and between lines.
 
-    This is the primary control on effective lateral resolution. The inversion links soundings via
-    a Delaunay triangulation of their positions, and alpha_r scales how strongly adjacent soundings
-    are pulled toward each other.
+    The lateral links are normally split along and between flight lines, each kind with its own
+    weight (alpha_r_inline, alpha_r_otherline). That needs a line column and the flight order
+    within each line, an along-line distance (xdist) or a time (timestamp) column; data
+    normalized by libaarhusxyz always have both. Data without either fall back to linking the
+    soundings by a Delaunay triangulation of their positions, every link weighted by alpha_r, and
+    the run log and the outputs' model_info (lateral_links) say so.
 
-    What alpha_r means depends on regularization__distance_weighted:
-      - False (default): every triangulation link is a plain difference, whatever its length, so
-        alpha_r is a per-link weight, not a length scale. A link between two flight lines
-        kilometers apart weighs the same as one between neighboring soundings on a line
-        (ymerflow-business#119). The guidance below applies to this mode.
-      - True: each difference is divided by the link's length, so lateral smoothness is a
-        gradient in meters and long links are automatically weak. alpha_r then sets a length
-        scale: L_r = sqrt(alpha_r / alpha_s) meters (e.g. alpha_s 1e-4, alpha_r 1 → 100 m),
-        and L_r can be given instead.
-
-    To target an effective lateral resolution D with sounding spacing d (distance_weighted False), set:
-        alpha_r ≈ (D / d)² × alpha_z
-    For example, with 30 m sounding spacing and a target resolution of ~100 m:
-        alpha_r ≈ (100/30)² × 1.0 ≈ 10
-
-    alpha_r has no effect on vertical structure within a sounding — use alpha_z for that.
-    The default (1.0, isotropic with alpha_z) is appropriate when the sounding spacing already
-    matches your desired lateral resolution. Increase alpha_r for laterally continuous geology
-    (e.g., sedimentary basins); keep it low if you expect sharp lateral boundaries.
+    Each link's difference is divided by the link's length (ymerflow-business#119), so lateral
+    smoothness is a gradient and alpha_r is easier to read as its length scale,
+    L_r = sqrt(alpha_r / alpha_s): the default 25 with alpha_s 1e-4 is L_r 500 m. alpha_r has no
+    effect on vertical structure within a sounding; use alpha_z for that.
     """
-    regularization__L_r: length_scale_of("alpha_r") = None
+    regularization__L_r: float = 500.
     """Length scale of alpha_r, in the CRS linear unit (m or ft): alpha_r = alpha_s * L_r**2.
 
-    Another way to give alpha_r, with distance_weighted on. Given alone, a length sets its alpha
-    and an alpha sets its length; given together they must agree to one part in a million, or
-    the run stops naming both. Giving the length keeps the length scale when alpha_s changes.
-    The same holds for L_z, L_inline and L_otherline. The run log prints every alpha with its
-    length."""
-    regularization__alpha_z = 1.
-    """Vertical smoothness weight — penalizes resistivity differences between adjacent layers within each sounding.
+    Another way to give alpha_r. An alpha's default and its length's default agree at the default
+    alpha_s, and a default never counts as given: set one of the pair and the other follows from
+    it; set both and they must agree to one part in a million, or the run stops naming both. Set
+    neither and the default length holds, so changing only alpha_s keeps the length and moves the
+    alpha. The same holds for L_z, L_inline and L_otherline. The default lengths are meters; with
+    a CRS in feet, give them. The run log prints every alpha with its length."""
+    regularization__alpha_z = 0.25
+    """Vertical smoothness weight: penalizes resistivity gradients between adjacent layers within each sounding.
 
-    Controls how sharply resistivity is allowed to change with depth. The ratio alpha_z / alpha_r
-    sets the anisotropy of the regularization:
-      - alpha_z = alpha_r (default): isotropic — lateral and vertical gradients are penalized equally.
-      - alpha_z > alpha_r: enforces stronger vertical smoothness, useful for environments with
-        well-defined horizontal layering and little lateral variation.
-      - alpha_z < alpha_r: allows more vertical structure while enforcing lateral continuity, useful
-        when you expect sharp boundaries at depth but a laterally uniform stratigraphy.
+    Each difference is divided by the distance between the layer centers, so vertical smoothness
+    is a gradient and alpha_z sets a vertical length scale, L_z = sqrt(alpha_z / alpha_s): the
+    default 0.25 with alpha_s 1e-4 is L_z 50 m. A longer L_z gives models that change more slowly
+    with depth; a shorter one allows sharper boundaries at depth.
 
-    Note that the absolute values of alpha_r and alpha_z matter less than their ratio — doubling
-    both changes nothing about the model shape, only about how alpha_s balances against smoothness.
-
-    With regularization__distance_weighted False (default) this is a per-layer-interface weight;
-    with it True, differences are divided by the distance between layer centers and alpha_z sets a
-    vertical length scale: L_z = sqrt(alpha_z / alpha_s) meters (alpha_s 1e-4, alpha_z 0.0625 → 25 m).
+    The ratio of the lateral to the vertical length sets the anisotropy of the regularization:
+    by default the model is smoothed over 500 m laterally and 50 m vertically.
     """
-    regularization__L_z: length_scale_of("alpha_z") = None
+    regularization__L_z: float = 50.
     "Length scale of alpha_z, in the CRS linear unit: alpha_z = alpha_s * L_z**2. Give either one; see L_r."
-    regularization__distance_weighted: bool = False
-    """Divide each smoothness difference by the real distance it spans (ymerflow-business#119).
+    regularization__distance_weighted: typing.Annotated[bool, {"swaggerspect_deprecated": True}] = None
+    """Deprecated and ignored: distance weighting is always on (ymerflow-business#119). Leave it unset.
 
-    False (default, historical behavior): every lateral triangulation link and every layer
-    interface is a plain difference, so alpha_r and alpha_z are per-link and per-layer weights,
-    not length scales. Because the triangulation joins neighboring flight lines, a sounding is then
-    tied to a line kilometers away as strongly as to its own neighbors wherever the data are weak.
-
-    True: lateral differences are divided by the link length and vertical ones by the distance
-    between layer centers, as in SimPEG's tensor-mesh regularization and Workbench LCI/SCI. Long
-    cross-line links become weak automatically, and alpha_r / alpha_z set length scales in meters:
-    L = sqrt(alpha / alpha_s). Existing alpha values do not carry over between the two modes.
-    """
-    regularization__alpha_r_inline: float = None
+    Accepted only so that saved parameter sets that carry it still run: true is ignored with a
+    warning, false stops the run. To be removed; see docs/plans/drop-distance-weighted.md."""
+    regularization__alpha_r_inline: float = 25.
     """Lateral weight of the links along each flight line (YmerFlow/simpeg#31).
 
-    Setting this or alpha_r_otherline, or one of their lengths, splits the lateral smoothness in
-    two kinds of link. Inline links join consecutive soundings of the same line in flight order
-    (by along-line distance, xdist, or by time where there is none). Otherline links are the
-    Delaunay edges between soundings on different lines; Delaunay edges between two soundings of
-    the same line are left out, since the inline chain replaces them. A tie line is simply
-    another line, so a crossing is a short otherline link. The weight not set defaults to
-    alpha_r. Needs distance_weighted on and a line column. With both unset, the lateral
-    smoothness is alpha_r on every Delaunay edge, as before."""
-    regularization__L_inline: length_scale_of("alpha_r_inline") = None
+    The lateral smoothness has two kinds of link, each with its own weight. Inline links join
+    consecutive soundings of the same line in flight order (by along-line distance, xdist, or by
+    time where there is none). Otherline links are the Delaunay edges between soundings on
+    different lines; Delaunay edges between two soundings of the same line are left out, since
+    the inline chain replaces them. A tie line is simply another line, so a crossing is a short
+    otherline link. Both default to 25 (L 500 m at alpha_s 1e-4), so by default every link has
+    the same length scale. Needs a line column and an xdist or timestamp column; without either,
+    the links fall back to the triangulation with alpha_r (see alpha_r). Both 0 leaves no lateral
+    smoothness."""
+    regularization__L_inline: float = 500.
     "Length scale of alpha_r_inline, in the CRS linear unit: alpha_r_inline = alpha_s * L_inline**2. Give either one; see L_r."
-    regularization__alpha_r_otherline: float = None
+    regularization__alpha_r_otherline: float = 25.
     """Lateral weight of the links between flight lines; see alpha_r_inline.
 
-    With distance weighting, the pull a sounding feels from parallel lines a distance l away is
-    about 4 * (L_otherline / l)**2 relative to the smallness, so holding lines 2 km apart together
+    The pull a sounding feels from parallel lines a distance l away is about
+    4 * (L_otherline / l)**2 relative to the smallness, so holding lines 2 km apart together
     takes L_otherline of the order of a kilometer: at 100 m the lines are effectively
-    independent. 0 inverts each line on its own, all lines sharing one beta schedule and one
-    stopping rule."""
-    regularization__L_otherline: length_scale_of("alpha_r_otherline") = None
+    independent, and at the default 500 m lines 2 km apart pull on each other at about a
+    quarter of the smallness. 0 inverts each line on its own, all lines sharing one beta
+    schedule and one stopping rule."""
+    regularization__L_otherline: float = 500.
     "Length scale of alpha_r_otherline, in the CRS linear unit: alpha_r_otherline = alpha_s * L_otherline**2. Give either one; see L_r."
 
     def _given(self, name):
@@ -914,49 +1019,66 @@ class XYZSystem(object):
         -------
         dict
             ``alpha_s``; ``alpha_r``, ``L_r``; ``alpha_z``, ``L_z``; ``alpha_r_inline``,
-            ``L_inline``, ``alpha_r_otherline``, ``L_otherline`` (None unless the lateral
-            smoothness is split); ``split`` (bool). Lengths are in the CRS linear unit, None
-            where a length has no meaning (distance weighting off, or alpha_s 0).
+            ``L_inline``, ``alpha_r_otherline``, ``L_otherline``; ``split`` (bool), whether
+            the data have the line and flight-order columns the split along and between lines
+            needs (otherwise the lateral links are the triangulation's, with ``alpha_r``).
+            Lengths are in the CRS linear unit, None where alpha_s is 0 (a length has no
+            meaning then).
 
         Raises
         ------
         ValueError
-            If an alpha and its length disagree, or a length or the split is asked for with
-            distance weighting off.
+            If an alpha and its length were both given and disagree, or the deprecated
+            regularization__distance_weighted is false.
         """
+        if self.regularization__distance_weighted is not None:
+            if not self.regularization__distance_weighted:
+                raise ValueError("regularization__distance_weighted = False is no longer possible: "
+                                 "distance weighting is always on. Remove the field from the parameters.")
+            warnings.warn("regularization__distance_weighted is deprecated and ignored, since distance "
+                          "weighting is always on; remove it from the parameters. It is to be dropped, "
+                          "see docs/plans/drop-distance-weighted.md.", FutureWarning)
         alpha_s = self.regularization__alpha_s
-        weighted = self.regularization__distance_weighted
         w = {"alpha_s": alpha_s}
 
-        def pair(alpha, length, default):
+        def pair(alpha, length):
             a_name, l_name = "regularization__" + alpha, "regularization__" + length
-            L = getattr(self, l_name)
-            if L is not None and not weighted:
-                raise ValueError(f"{l_name} = {L:g} is a length scale, which needs "
-                                 "regularization__distance_weighted = True")
-            given = getattr(self, a_name) if self._given(a_name) else None
-            a, L = resolve_pair(given, L, alpha_s, a_name, l_name)
-            if a is None:
-                a, L = resolve_pair(default, None, alpha_s, a_name, l_name)
-            w[alpha], w[length] = a, (L if weighted else None)
+            a, L = (getattr(self, n) if self._given(n) else None for n in (a_name, l_name))
+            # A form may send every field, defaults included: of a pair given together, one
+            # left at its default gives way to the other (the alpha, if both are).
+            if a is not None and L is not None:
+                if a == getattr(XYZSystem, a_name):
+                    a = None
+                elif L == getattr(XYZSystem, l_name):
+                    L = None
+            if a is None and L is None:
+                # Defaults never count as given: the default length holds and the alpha
+                # follows alpha_s, or with alpha_s 0 (no length) the default alpha.
+                L = getattr(self, l_name) if alpha_s > 0 else None
+                a = getattr(self, a_name) if L is None else None
+            w[alpha], w[length] = resolve_pair(a, L, alpha_s, a_name, l_name)
 
-        pair("alpha_r", "L_r", self.regularization__alpha_r)
-        pair("alpha_z", "L_z", self.regularization__alpha_z)
-        pair("alpha_r_inline", "L_inline", None)
-        pair("alpha_r_otherline", "L_otherline", None)
-        w["split"] = w["alpha_r_inline"] is not None or w["alpha_r_otherline"] is not None
-        if w["split"] and not weighted:
-            raise ValueError("regularization__alpha_r_inline and alpha_r_otherline need "
-                             "regularization__distance_weighted = True: without it they are "
-                             "per-link weights with no length meaning")
-        if w["split"]:
-            for kind in ("inline", "otherline"):
-                if w["alpha_r_" + kind] is None:
-                    w["alpha_r_" + kind], w["L_" + kind] = w["alpha_r"], w["L_r"]
+        pair("alpha_r", "L_r")
+        pair("alpha_z", "L_z")
+        pair("alpha_r_inline", "L_inline")
+        pair("alpha_r_otherline", "L_otherline")
+        w["split"] = None not in self._flight_order_columns()
         return w
+
+    def _flight_order_columns(self):
+        """The line column and the flight-order column (xdist, else timestamp); None for each the data lack."""
+        fl = self.xyz.flightlines
+        return (self.xyz.line_id_column,
+                next((c for c in ("xdist", "timestamp") if c in fl.columns), None))
 
     def _print_smoothness(self, w):
         """Print every smoothness alpha with its length scale, for the run log."""
+        if not w["split"]:
+            line_col, _ = self._flight_order_columns()
+            missing = ("line" if line_col is None
+                       else "along-line distance (xdist) or time (timestamp)")
+            print(f"##SMOOTHNESS## The data have no {missing} column, so the lateral links are "
+                  "the triangulation's, all with alpha_r, instead of split along and between lines.")
         unit = crs_unit(self.xyz.model_info.get("projection"))
         lateral = ([("alpha_r_inline", "L_inline"), ("alpha_r_otherline", "L_otherline")]
                    if w["split"] else [("alpha_r", "L_r")])
@@ -981,21 +1103,9 @@ class XYZSystem(object):
         edges : ndarray (n_links, 2) of int
             Sounding index pairs; links whose alpha is 0 are left out.
         alphas : ndarray (n_links,)
-
-        Raises
-        ------
-        ValueError
-            If the data have no line column, or neither along-line distance nor time.
         """
         fl = self.xyz.flightlines
-        line_col = self.xyz.line_id_column
-        if line_col is None:
-            raise ValueError("Smoothing along and between lines needs a line column "
-                             "(Line, line_no, ...), and the data have none")
-        order_col = next((c for c in ("xdist", "timestamp") if c in fl.columns), None)
-        if order_col is None:
-            raise ValueError("Smoothing along and between lines needs the flight order of each "
-                             "line: an along-line distance (xdist) or a time (timestamp) column")
+        line_col, order_col = self._flight_order_columns()
         line = fl[line_col].to_numpy()
         inline = inline_links(line, fl[order_col].to_numpy())
         other = otherline_links(delaunay_edges, line)
@@ -1008,7 +1118,8 @@ class XYZSystem(object):
     def make_regularization(self, thicknesses):
         w = self.smoothness_weights()
         self._print_smoothness(w)
-        coords = self.xyz.flightlines[[self.xyz.x_column, self.xyz.y_column]].astype(float).values
+        self.smoothness_report = {"lateral_links": "inline_otherline" if w["split"] else "triangulation"}
+        coords =self.xyz.flightlines[[self.xyz.x_column, self.xyz.y_column]].astype(float).values
         hz = np.r_[thicknesses, thicknesses[-1]]
 
         # Build the 2-D lateral mesh by triangulating the sounding positions.
@@ -1049,7 +1160,6 @@ class XYZSystem(object):
         # triangulation may have needed; Delaunay keeps the input point order.
         mesh_reg = simpeg.regularization.LCRegularizationMesh(
             [mesh_radial, mesh_vertical],
-            distance_weighted=self.regularization__distance_weighted,
             locations=coords,
             edges=edges,
             edge_weights=alphas,
@@ -1073,8 +1183,8 @@ class XYZSystem(object):
     "Starting beta, used as given in place of an estimate. Leave blank (default) to estimate it: beta0_ratio times the eigenvalue estimate on a cold start, warm_factor times the start models' recorded final_beta on a warm start."
     directives__beta__warm_factor : float = 3.
     "Warm start only (startmodel__dataset): the starting beta is this factor times the final_beta the start models recorded (their median, when there are several). Above 1 it gives the regularization room to reshape the start, for example to remove line-to-line differences, before beta cools again; too high and the first iterations smooth away the fit the start brought. If no start model records final_beta, beta is estimated from beta0_ratio instead and the log says so."
-    directives__beta__schedule : typing.Literal['fixed', 'misfit'] = 'fixed'
-    "How the regularization weight (beta) is reduced between Gauss-Newton iterations. 'fixed': divide by cooling_factor every cooling_rate iterations regardless of progress (the classic schedule). 'misfit': hold beta while the data misfit is still improving by more than progress_threshold per iteration, cool when it plateaus by cooling_factor (optionally scaled by the misfit ratio, see ratio_cap), never below beta_min_ratio times the starting beta, and stop when stall_iterations iterations of cooling improved the misfit by less than stall_progress. 'misfit' typically reaches the target in fewer iterations and stops cleanly when the data cannot be fit instead of running to max_iter."
+    directives__beta__schedule: typing.Literal["fixed", "misfit", "none"] = "fixed"
+    "How the regularization weight (beta) is reduced between Gauss-Newton iterations. 'fixed': divide by cooling_factor every cooling_rate iterations regardless of progress (the classic schedule). 'misfit': hold beta while the data misfit is still improving by more than progress_threshold per iteration, cool when it plateaus by cooling_factor (optionally scaled by the misfit ratio, see ratio_cap), never below beta_min (or beta_min_ratio times the starting beta), and stop when stall_iterations iterations of cooling improved the misfit by less than stall_progress. 'misfit' typically reaches the target in fewer iterations and stops cleanly when the data cannot be fit instead of running to max_iter. 'none': beta stays at its starting value for the whole run; with beta0 given, that is one beta for every line of a survey. Pair it with directives__target__enable False and optimizer__rel_norm_change to stop on convergence at that beta and read the misfit as QC."
     directives__beta__cooling_factor : float = 2.
     "Factor by which the regularization weight (beta) is divided at each cooling step. Default 2 halves beta each step. Larger values (4–10) cool faster and may converge in fewer iterations but risk overshooting the data misfit target. With schedule='misfit' this is the base factor, multiplied by the misfit ratio when far from the target."
     directives__beta__cooling_rate=1
@@ -1089,6 +1199,12 @@ class XYZSystem(object):
     "schedule='misfit' only. Length of the window, in iterations, over which the data misfit must improve by at least stall_progress while beta is being cooled; otherwise the inversion stops with the reason in the log. Default 6."
     directives__beta__stall_progress : float = 0.05
     "schedule='misfit' only. Minimum fractional improvement of the data misfit over the stall window for the inversion to continue. Default 0.05 (5%)."
+    directives__beta__beta_min: float = None
+    "Absolute floor on beta: the schedule cools as usual but never below it, and holds beta there once reached, so every line of a survey can end at the same beta. A starting beta below it is raised to it. With schedule='misfit' it takes the place of beta_min_ratio. Leave blank (default) for no absolute floor."
+    directives__target__enable: bool = True
+    "Stop the inversion when the data misfit reaches its target (chifact times the data in use). Default True. False keeps the target for the schedule to read, but the run goes on to optimizer__rel_norm_change or max_iter, and the misfit it ends with is reported as QC."
+    directives__target__chifact: float = 1.0
+    "Target data misfit as a multiple of the number of data in use: phi_d target = chifact x N. Default 1, an RMS misfit of 1."
     directives__irls__enable = False
     "Enable sparse (IRLS) inversion after the smooth L2 model converges. IRLS produces a model with sharper layer boundaries by iteratively reweighting the regularization. The smooth L2 model is always produced first and saved regardless."
     directives__irls__max_iterations = 30
@@ -1129,22 +1245,40 @@ class XYZSystem(object):
                                                          seed=self.directives__beta__seed)
             print('setting manual random seed for repeatabillity')
         else:
-            BetaEstimate = directives.BetaEstimate_ByEig(beta0_ratio=self.directives__beta__beta0_ratio)
-        if self.directives__beta__schedule == 'misfit':
+            BetaEstimate = directives.BetaEstimate_ByEig(
+                beta0_ratio=self.directives__beta__beta0_ratio
+            )
+        if self.directives__beta__schedule == "none":
+            schedule = None
+        elif self.directives__beta__schedule == "misfit":
             schedule = MisfitDrivenBetaSchedule(
                 progress_threshold=self.directives__beta__progress_threshold,
                 cooling_factor=self.directives__beta__cooling_factor,
                 ratio_cap=self.directives__beta__ratio_cap,
                 beta_min_ratio=self.directives__beta__beta_min_ratio,
+                beta_min=self.directives__beta__beta_min,
                 stall_iterations=self.directives__beta__stall_iterations,
                 stall_progress=self.directives__beta__stall_progress)
         else:
             schedule = simpeg.directives.BetaSchedule(coolingFactor=self.directives__beta__cooling_factor,
                                                       coolingRate=self.directives__beta__cooling_rate)
-        dirs = [
-            BetaEstimate,
-            schedule,
-            TargetMisfitInUse()]
+        target = TargetMisfitInUse(chifact=self.directives__target__chifact)
+        target.stop = self.directives__target__enable
+
+        dirs = [BetaEstimate]
+        if self.optimizer__rel_norm_change is not None:
+            if self.directives__irls__enable:
+                raise ValueError(
+                    "optimizer__rel_norm_change stops the smooth inversion at a held beta; with "
+                    "directives__irls__enable the IRLS stop rules apply instead, so set only one"
+                )
+            # before the schedule, so it reads the beta each iteration was solved with
+            dirs.append(RelativeNormChangeStop(self.optimizer__rel_norm_change))
+        if schedule is not None:
+            dirs.append(schedule)
+        if self.directives__beta__beta_min is not None:
+            dirs.append(BetaFloor(self.directives__beta__beta_min))
+        dirs.append(target)
 
         #            directives.SaveOutputEveryIteration(save_txt=False),
         if self.directives__irls__enable:
@@ -1165,11 +1299,38 @@ class XYZSystem(object):
         
     optimizer__max_iter=50
     "Maximum number of Gauss-Newton outer iterations. The inversion will stop early if the TargetMisfit directive is satisfied (data fit is good enough). With beta0_ratio=10 and cooling_rate=1, convergence in 20–35 iterations is typical. Increase to 60–80 only if the inversion is still improving at the limit."
+    optimizer__rel_norm_change: float = None
+    "Stop when the objective function (phi_d + beta x phi_m) fell by less than this fraction from one iteration to the next at the same beta: converged at that beta. Named after AarhusInv's RelNormChange. Only tested between iterations with the same beta, so it suits schedule 'none', or a schedule holding beta on beta_min. Leave blank (default) for no such stop; 0.01 (1%) is a reasonable start. Not with directives__irls__enable."
     optimizer__max_iter_cg=20
     "Maximum conjugate gradient (CG) iterations for the inner linear solve at each Gauss-Newton step. Increase if you see poor model updates per outer iteration, which can indicate a poorly conditioned problem. Default 20 is sufficient for most AEM problems."
     def make_optimizer(self):
         return optimization.InexactGaussNewton(maxIter = self.optimizer__max_iter, maxIterCG=self.optimizer__max_iter_cg)
     
+    def _print_final_misfit(self):
+        """Print the misfit the run ended with against its target, so it reads as QC."""
+        target = next(
+            (
+                d
+                for d in self.inv.directiveList.dList
+                if isinstance(d, TargetMisfitInUse)
+            ),
+            None,
+        )
+        phi_d = float(self.inv.invProb.phi_d)
+        if target is None or not target.phi_d_star:
+            return
+        n_used = target.phi_d_star
+        print(
+            "##MISFIT## final phi_d %.6g = %.3g x the target %.6g; RMS misfit %.3g over %d data in use"
+            % (
+                phi_d,
+                phi_d / target.target,
+                target.target,
+                np.sqrt(phi_d / n_used),
+                n_used,
+            )
+        )
+
     def make_inversion(self):
         thicknesses = self.make_thicknesses()
 
@@ -1210,10 +1371,10 @@ class XYZSystem(object):
     get their own. The predicted data of the final model are reused. If it fails, the inversion still
     returns its models, with a warning and without the DOI columns. Method, scale and
     thresholds are documented in simpeg.electromagnetics.utils.doi_utils."""
-    doi__upper: float = 1.5
-    "Threshold on the cumulative sensitivity for doi_upper, the shallow, conservative DOI. Default 1.5, Aarhus Workbench's DOIAbsHigh. A larger threshold gives a shallower DOI."
-    doi__lower: float = 0.75
-    "Threshold on the cumulative sensitivity for doi_lower, the deeper DOI. Default 0.75, Aarhus Workbench's DOIAbsLow (the paper's single threshold is 0.8)."
+    doi__upper: float = 1.2
+    "Threshold on the cumulative sensitivity for doi_upper, the shallow, conservative DOI. Default 1.2, the top of the range the paper tested; Aarhus Workbench's DOIAbsHigh is 1.5. A larger threshold gives a shallower DOI."
+    doi__lower: float = 0.6
+    "Threshold on the cumulative sensitivity for doi_lower, the deeper DOI. Default 0.6, the bottom of the range the paper tested; Aarhus Workbench's DOIAbsLow is 0.75 and the paper's single threshold 0.8."
     doi__weighted: bool = False
     "False (default): a layer's sensitivity is the sum of |d ln d / d ln sigma| over the gates used, the scale Aarhus Workbench reports and the default thresholds belong to. True: each term is also divided by the gate's relative uncertainty, eq. 3 of the paper as printed; with the default thresholds the DOI then sits at or near the model base."
     doi__write_sensitivity: bool = True
@@ -1313,6 +1474,7 @@ class XYZSystem(object):
         startmodel = _t("make_startmodel", lambda: self.make_startmodel(thicknesses))
         _t("inv.run (BetaEstimate + Gauss-Newton iterations)",
            lambda: self.inv.run(startmodel))
+        self._print_final_misfit()
 
         _pr.disable()
         for _sk in ("cumulative", "tottime"):
@@ -1358,8 +1520,10 @@ class XYZSystem(object):
                     obj.flightlines['cluster_id'] = cluster_id_full.values
 
         # final_beta is what a later warm start from these outputs reads back;
-        # startmodel_report says how this run's own start was made.
+        # startmodel_report says how this run's own start was made, and smoothness_report
+        # which lateral links the regularization used.
         info = dict(getattr(self, 'startmodel_report', {}))
+        info.update(getattr(self, 'smoothness_report', {}))
         recorder = getattr(self, '_beta_recorder', None)
         final_beta = recorder.beta if recorder is not None else None
         if final_beta is None:   # no iteration recorded

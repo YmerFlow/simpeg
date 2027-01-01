@@ -116,6 +116,7 @@ from .simulation import (
 )
 from .simulation_1d import Simulation1DLayered
 from .simulation_1d_stitched import Simulation1DLayeredStitched
+from .simulation_1d_stitched_external import Simulation1DLayeredStitchedExternal
 from .fields import (
     Fields3DMagneticFluxDensity,
     Fields3DElectricField,

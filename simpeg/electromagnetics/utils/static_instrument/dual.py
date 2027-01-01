@@ -3,6 +3,7 @@ import re
 import warnings
 
 import simpeg.electromagnetics.time_domain as tdem
+from simpeg import maps
 
 from . import base
 import typing
@@ -154,10 +155,11 @@ class MeasuredTEMXYZSystem(base.XYZSystem):
     simulation__receiver_filters: bool = True
     """Apply the receiver low-pass filters the GEX declares.
 
-    A GEX can describe up to two first-order low-pass filters between the
+    A GEX can describe up to two low-pass filters between the
     receiver coil and the recorded gate: the coil filter
     (``General/RxCoilLPFilter1``) and a per-channel board filter
-    (``Channel<n>/TiBLowPassFilter``), each written as ``<order> <cutoff Hz>``.
+    (``Channel<n>/TiBLowPassFilter``), each written as ``<order> <cutoff Hz>``,
+    the order read as AarhusInv reads it (``receiver_filters``).
     They shape the earliest gates strongly: on the SkyTEM 304 (210 kHz and
     300 kHz) leaving them out puts the forward 20% low at 8-13 us and 3% low
     at 300 us against Workbench's forward of the same model, which an
@@ -171,7 +173,12 @@ class MeasuredTEMXYZSystem(base.XYZSystem):
         """The low-pass filters the GEX declares for a channel number.
 
         Returns ``[(order, cutoff_hz), ...]`` with up to two entries, coil filter
-        first; an entry is omitted where the GEX does not declare it.
+        first; an entry is omitted where the GEX does not declare it, or
+        declares an order of 0 or below, which is no filter (the Workbench
+        layout writes ``TiBLowPassFilter=-1 1`` for no board filter). An integer
+        order n of 1 or more is a Butterworth filter of order n, and an order
+        between 0 and 1 a Gaussian-RLC filter with that damping
+        (``time_domain.receivers.gex_low_pass_response``).
         libaarhusxyz folds the trailing digit of ``RxCoilLPFilter1`` into the
         key, so the coil filter is read as ``RxCoilLPFilter``.
         """
@@ -187,6 +194,8 @@ class MeasuredTEMXYZSystem(base.XYZSystem):
             if spec.size != 2 or spec[1] <= 0:
                 raise ValueError(
                     "GEX low-pass filter must be '<order> <cutoff Hz>', got %r" % (spec,))
+            if spec[0] <= 0:
+                continue
             filters.append((float(spec[0]), float(spec[1])))
         return filters
 
@@ -319,6 +328,149 @@ class MeasuredTEMXYZSystem(base.XYZSystem):
                 "%d entries. Most likely its TransmitterMoment label points at "
                 "another channel's table, which is a different length."
                 % (ch, n_gates, n_times))
+
+    def make_anemone_simulation(self, survey, thicknesses):
+        """The stitched simulation with anemone's forward, built from the GEX.
+
+        Called by ``make_simulation`` when ``simulation__forward`` is 'anemone'.
+        The anemone forward gets the same instrument ``make_system`` describes
+        to simpeg, read from the same GEX fields, with what anemone can model
+        beyond simpeg's forward here: the transmitter as the polygon
+        ``TxLoopPoint`` instead of a point dipole, and each gate averaged over
+        its window (the open and close times of ``gate_times``) instead of
+        sampled at its center. The response of 1 A in the loop is divided by
+        ``TxLoopArea``, the area the data were normalized with. The receiver
+        filters are the ones
+        ``receiver_filters`` returns, and the primary field is scaled by each
+        channel's ``PrimaryFieldDampingFactor`` (left out where the GEX does
+        not declare one, as in simpeg's forward).
+
+        anemone averages a gate in the logarithm of time, so it cannot compute
+        a gate whose window opens at or before time zero. Those gates are
+        returned as 0, and must not be in use.
+
+        Parameters
+        ----------
+        survey : simpeg.electromagnetics.time_domain.Survey
+            From ``make_survey``: one source per sounding and channel.
+        thicknesses : numpy.ndarray
+            Layer thicknesses [m], top down, without the halfspace.
+
+        Returns
+        -------
+        simpeg.electromagnetics.time_domain.Simulation1DLayeredStitchedExternal
+            With ``sigmaMap`` an ``ExpMap``, as the simpeg forward has it: the
+            model is the natural log of conductivity [S/m], sounding by sounding.
+
+        Raises
+        ------
+        ImportError
+            If torch or anemone is not installed; the message names which.
+        NotImplementedError
+            If the transmitter or a receiver channel is not vertical: anemone
+            models the vertical field of a horizontal loop.
+        ValueError
+            If the GEX has no ``TxLoopPoint``, or a gate that opens at or
+            before time zero is in use.
+        """
+        general = self.gex.General
+        if self.tx_orientation != 'z':
+            raise NotImplementedError(
+                "The anemone forward models a horizontal transmitter loop "
+                "(tx_orientation 'z'), not %r." % self.tx_orientation)
+        for ch in self.channels:
+            if self._orientation(ch) != 'z':
+                raise NotImplementedError(
+                    "The anemone forward computes the vertical field only; "
+                    "channel %d is the %r component. Use simulation__forward="
+                    "'simpeg' for this system." % (ch, self._orientation(ch)))
+        if "TxLoopPoint" not in general:
+            raise ValueError(
+                "The anemone forward models the transmitter as the GEX's "
+                "polygon loop, but this GEX declares no TxLoopPoint.")
+
+        # Loop vertices [m] in the instrument's frame, and the receiver in the
+        # same frame: its height above the loop read as make_system reads it
+        loop_xy = np.asarray(general["TxLoopPoint"], dtype=float)[:, :2]
+        rx = np.asarray(general.get('RxCoilPosition', np.zeros(3)), dtype=float)
+        receiver_position = (rx[0], rx[1], np.abs(rx[2]))
+
+        channels, computed = [], []
+        for ch in self.channels:
+            # [center, open, close] per gate [s], after the GEX's time shifts,
+            # for the gates the system keeps: the survey's gates, in its order
+            table = np.asarray(self.gex.gate_times(ch), dtype=float)
+            table = table[self.times_filter[ch - 1]]
+            opens_after_zero = table[:, 1] > 0
+            computed.append(opens_after_zero)
+            damping = _channel_field(self.gex, ch, 'PrimaryFieldDampingFactor')
+            channels.append(dict(
+                gate_open=table[opens_after_zero, 1],
+                gate_close=table[opens_after_zero, 2],
+                waveform=self._waveform_points(ch),
+                filters=(self.receiver_filters(ch)
+                         if self.simulation__receiver_filters else []),
+                primary_factor=0.0 if damping is None else float(damping)))
+        data_computed = np.concatenate(computed)
+
+        # A gate anemone cannot compute comes back as 0. That is only right
+        # where the gate carries no weight, so refuse one that is in use.
+        # (A model being forward-modelled has no data, and nothing to check.)
+        xyz = self.xyz
+        has_data = all("dbdt_ch%dgt" % ch in xyz.layer_data for ch in self.channels)
+        if has_data and not data_computed.all():
+            in_use = np.isfinite(self.uncert_array).reshape(len(xyz.flightlines), -1)
+            n_in_use = in_use[:, ~data_computed].sum(axis=0)
+            if n_in_use.any():
+                position = 0
+                problems = []
+                for ch, mask in zip(self.channels, computed):
+                    counts = np.zeros(len(mask), dtype=int)
+                    counts[~mask] = n_in_use[position:position + int((~mask).sum())]
+                    position += int((~mask).sum())
+                    gates = np.flatnonzero(counts)
+                    if len(gates):
+                        problems.append(
+                            "channel %d gate %s (counted from 0)"
+                            % (ch, ", ".join(str(g) for g in gates)))
+                raise ValueError(
+                    "The anemone forward cannot compute a gate whose window "
+                    "opens at or before time zero, and these are in use: %s. "
+                    "Switch them off (the GEX's RemoveInitialGates, or the "
+                    "in-use flags), or set simulation__forward='simpeg'."
+                    % "; ".join(problems))
+
+        # torch and anemone are imported only here, when this forward is chosen
+        try:
+            from simpeg.electromagnetics.time_domain import anemone_backend
+        except ImportError as err:
+            raise ImportError(
+                "simulation__forward is 'anemone', but %s is not installed in "
+                "this environment. The anemone forward needs torch and anemone "
+                "(the simpeg[anemone] extra). Install them, or set "
+                "simulation__forward='simpeg'."
+                % (err.name or "one of its packages")) from err
+
+        # One operator at the lowest altitude; every sounding is then reached
+        # by a factor of 1 or less (AnemoneBackend)
+        heights = xyz.flightlines[xyz.alt_column].astype(float).values
+        backend = anemone_backend.AnemoneBackend(
+            loop_xy, receiver_position, channels,
+            reference_height=float(np.min(heights)),
+            # the data were divided by the GEX's loop area, so the forward is too
+            moment_area=float(self.area),
+            device=self.simulation__device,
+            dtype=self.simulation__dtype,
+            batch_size=self.simulation__batch_size,
+            n_threads=self._simulation_n_cpu())
+        return tdem.Simulation1DLayeredStitchedExternal(
+            survey=survey,
+            thicknesses=thicknesses,
+            sigmaMap=maps.ExpMap(nP=self.n_param(thicknesses)),
+            # not used by this forward; the inversion takes it for the regularization
+            solver=self._simulation_solver(),
+            backend=backend,
+            data_computed=data_computed)
 
     def make_system(self, idx, location, times):
         # FIXME: Martin says set z to altitude, not z (subtract topo), original code from seogi doesn't work!
